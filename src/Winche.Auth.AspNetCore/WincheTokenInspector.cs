@@ -57,9 +57,27 @@ public sealed class WincheTokenInspector
     }
 
     /// <summary>Fetches a provider's discovery document: does the address work, does its issuer match, how many keys.</summary>
-    public async Task<ProviderCheck> CheckProviderAsync(string issuer, string? authority = null, bool requireHttps = true, CancellationToken ct = default)
+    public async Task<ProviderCheck> CheckProviderAsync(string issuer, string? authority = null, bool requireHttps = true, CancellationToken ct = default, string? keysAddress = null)
     {
         if (!Uri.TryCreate(issuer, UriKind.Absolute, out _)) return new ProviderCheck(false, null, 0, [], "That isn't a full address.");
+        // With a keys address, what validation reads: the keys there (the issuer is checked against the setting).
+        if (keysAddress is { Length: > 0 } keys)
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                var config = await new JwksRetriever().GetConfigurationAsync(keys, new HttpDocumentRetriever { RequireHttps = requireHttps }, timeout.Token);
+                var algorithms = config.JsonWebKeySet.Keys.Select(k => k.Alg).Where(a => !string.IsNullOrEmpty(a)).Distinct().ToArray();
+                return config.SigningKeys.Count > 0
+                    ? new ProviderCheck(true, issuer, config.SigningKeys.Count, algorithms, null)
+                    : new ProviderCheck(false, issuer, 0, algorithms, $"{keys} has no signing keys.");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                return new ProviderCheck(false, null, 0, [], $"Couldn't read the keys at {keys}: {Root(ex).Message}");
+            }
+        }
         var root = (authority is { Length: > 0 } a ? a : issuer).TrimEnd('/');
         try
         {

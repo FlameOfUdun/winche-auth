@@ -34,6 +34,15 @@ public sealed record IdentityProvidersSettings
                 problems.Add($"{label}: the issuer must use https (or turn off \"require https\" for local testing).");
             if (p.Authority is { Length: > 0 } a && !Uri.TryCreate(a, UriKind.Absolute, out _))
                 problems.Add($"{label}: the discovery address must be a full address.");
+            if (p.KeysAddress is { Length: > 0 } k)
+            {
+                if (!Uri.TryCreate(k, UriKind.Absolute, out var keys) || keys.Scheme is not ("http" or "https"))
+                    problems.Add($"{label}: the keys address must be a full address, like https://auth.example.com/realms/app/protocol/openid-connect/certs.");
+                else if (keys.Scheme != Uri.UriSchemeHttps && p.RequireHttps)
+                    problems.Add($"{label}: the keys address must use https (or turn off \"require https\", e.g. for an address inside your network).");
+                if (p.Authority is { Length: > 0 })
+                    problems.Add($"{label}: give a discovery address or a keys address, not both (with a keys address the discovery document isn't read).");
+            }
             if (p.ValidateAudience && (p.Audiences.Count == 0 || p.Audiences.Any(string.IsNullOrWhiteSpace)))
                 problems.Add($"{label}: give the audience (the app's client id at the provider), or stop checking it.");
             if (string.IsNullOrWhiteSpace(p.UidClaim)) problems.Add($"{label}: say which field holds the user's id (usually sub).");
@@ -67,6 +76,12 @@ public sealed record TrustedProviderSettings
 
     /// <summary>Where its discovery document and keys are, when not at the issuer.</summary>
     public string? Authority { get; init; }
+
+    /// <summary>
+    /// Where its signing keys (a JWKS) are, when not where its discovery document says: e.g. inside the network while
+    /// its discovery document gives a public address. Set, the discovery document isn't read.
+    /// </summary>
+    public string? KeysAddress { get; init; }
 
     /// <summary>The <c>aud</c> values its tokens may carry.</summary>
     public List<string> Audiences { get; init; } = [];

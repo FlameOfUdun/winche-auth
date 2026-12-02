@@ -79,6 +79,8 @@ public sealed class TrustedIssuer
     public string? DisplayName { get; set; }
     /// <summary>Its OpenID Connect address; keys come from its discovery document.</summary>
     public string? Authority { get; set; }
+    /// <summary>Where its signing keys (a JWKS) are, when not where its discovery document says; set, no discovery document is read.</summary>
+    public string? KeysAddress { get; set; }
     /// <summary>The <c>iss</c> its tokens carry; the authority when not set.</summary>
     public string? Issuer { get; set; }
     /// <summary>The <c>aud</c> its tokens must carry. Required unless <see cref="ValidateAudience"/> is false.</summary>
@@ -113,16 +115,16 @@ public sealed class TrustedIssuer
     internal void Validate()
     {
         if (string.IsNullOrWhiteSpace(Authority) && string.IsNullOrWhiteSpace(Issuer))
-            throw new InvalidOperationException($"Trusted issuer '{Name}': set Authority (or Issuer with SigningKeys).");
-        if (string.IsNullOrWhiteSpace(Authority) && SigningKeys is null)
-            throw new InvalidOperationException($"Trusted issuer '{Name}': without an Authority, set SigningKeys.");
+            throw new InvalidOperationException($"Trusted issuer '{Name}': set Authority (or Issuer with KeysAddress or SigningKeys).");
+        if (string.IsNullOrWhiteSpace(Authority) && string.IsNullOrWhiteSpace(KeysAddress) && SigningKeys is null)
+            throw new InvalidOperationException($"Trusted issuer '{Name}': without an Authority, set KeysAddress or SigningKeys.");
         if (ValidateAudience && string.IsNullOrWhiteSpace(Audience))
             throw new InvalidOperationException($"Trusted issuer '{Name}': set Audience, or ValidateAudience = false.");
     }
 
     internal TrustedProviderSettings ToSettings() => new()
     {
-        Name = Name, DisplayName = DisplayName, Issuer = EffectiveIssuer, Authority = Authority,
+        Name = Name, DisplayName = DisplayName, Issuer = EffectiveIssuer, Authority = Authority, KeysAddress = KeysAddress,
         Audiences = Audience is null ? [] : [Audience], ValidateAudience = ValidateAudience, UidClaim = UidClaim,
         Claims = Claims is null ? null : [.. Claims], RequireHttps = RequireHttpsMetadata,
     };

@@ -126,12 +126,19 @@ internal sealed class TokenChecker(IServiceProvider services, WincheTokenProvide
         return current;
     }
 
+    /// <summary>
+    /// Where a provider's keys come from: its keys address when it has one (a JWKS read as it is), else its discovery
+    /// document's <c>jwks_uri</c>. Kept per address, so a changed setting gets a manager of its own.
+    /// </summary>
     internal ConfigurationManager<OpenIdConnectConfiguration> Metadata(TrustedProviderSettings provider)
     {
+        var documents = new HttpDocumentRetriever { RequireHttps = provider.RequireHttps };
+        if (provider.KeysAddress is { Length: > 0 } keys)
+            return _metadata.GetOrAdd($"keys|{keys}|{provider.RequireHttps}", _ =>
+                new ConfigurationManager<OpenIdConnectConfiguration>(keys, new JwksRetriever(), documents));
         var authority = (provider.Authority is { Length: > 0 } a ? a : provider.Issuer).TrimEnd('/');
         return _metadata.GetOrAdd($"{authority}|{provider.RequireHttps}", _ => new ConfigurationManager<OpenIdConnectConfiguration>(
-            $"{authority}/.well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(),
-            new HttpDocumentRetriever { RequireHttps = provider.RequireHttps }));
+            $"{authority}/.well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(), documents));
     }
 
     internal static Dictionary<string, object?> Payload(JsonWebToken jwt)
@@ -165,4 +172,16 @@ internal sealed class TokenChecker(IServiceProvider services, WincheTokenProvide
 
     private static CheckedToken Fail(string error, TrustedProviderSettings? provider = null) =>
         new(false, error, provider?.Name, provider?.DisplayName ?? provider?.Name, null, null, []);
+}
+
+/// <summary>A provider's signing keys from its keys address (a JWKS), with no discovery document.</summary>
+internal sealed class JwksRetriever : IConfigurationRetriever<OpenIdConnectConfiguration>
+{
+    public async Task<OpenIdConnectConfiguration> GetConfigurationAsync(string address, IDocumentRetriever retriever, CancellationToken cancel)
+    {
+        var jwks = new JsonWebKeySet(await retriever.GetDocumentAsync(address, cancel));
+        var config = new OpenIdConnectConfiguration { JsonWebKeySet = jwks };
+        foreach (var key in jwks.GetSigningKeys()) config.SigningKeys.Add(key);
+        return config;
+    }
 }

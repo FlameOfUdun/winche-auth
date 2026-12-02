@@ -21,6 +21,9 @@ public sealed class FakeOidcProvider : IAsyncDisposable
     private readonly WebApplication _app;
     public RsaSecurityKey Key { get; } = new(RSA.Create(2048)) { KeyId = "OqSi2" };
     public string Issuer { get; }
+    /// <summary>The keys address the discovery document gives (null: the real one): a test can point it nowhere.</summary>
+    public string? JwksUriInDiscovery { get; set; }
+    public string KeysUrl => Issuer + "/protocol/openid-connect/certs";
 
     private FakeOidcProvider(WebApplication app, string issuer) { _app = app; Issuer = issuer; }
 
@@ -33,7 +36,7 @@ public sealed class FakeOidcProvider : IAsyncDisposable
         FakeOidcProvider? self = null;
         app.MapGet("/realms/clinic/.well-known/openid-configuration", () => Results.Json(new Dictionary<string, object>
         {
-            ["issuer"] = self!.Issuer, ["jwks_uri"] = self.Issuer + "/protocol/openid-connect/certs",
+            ["issuer"] = self!.Issuer, ["jwks_uri"] = self.JwksUriInDiscovery ?? self.KeysUrl,
             ["id_token_signing_alg_values_supported"] = new[] { "RS256" },
         }));
         app.MapGet("/realms/clinic/protocol/openid-connect/certs", () =>
@@ -111,6 +114,97 @@ public class ProviderSettingsTests(PostgresFixture pg)
         // Reset to the code's values: Keycloak is no longer trusted.
         await store.ResetAsync(WincheAuthDefaults.SettingsArea, "admin@example.com", "Undo");
         Assert.True((await app.WhoAmI(token)).TryGetProperty("signedOut", out _));
+    }
+
+    private static JsonNode WithKeys(FakeOidcProvider idp, string? keysAddress, string? authority = null) =>
+        System.Text.Json.JsonSerializer.SerializeToNode(new IdentityProvidersSettings
+        {
+            TrustWincheAuth = true,
+            Providers = [new TrustedProviderSettings
+            {
+                Name = "keycloak", Kind = "keycloak", Issuer = idp.Issuer, Authority = authority, KeysAddress = keysAddress,
+                Audiences = ["clinic-api"], RequireHttps = false,
+            }],
+        }, SettingsArea.Json)!;
+
+    [Fact]
+    public async Task A_keys_address_is_read_instead_of_the_discovery_documents()
+    {
+        // The discovery document points its keys somewhere this server can't reach (a public address behind a CDN,
+        // say); the keys themselves are reachable at another address (inside the network).
+        await using var idp = await FakeOidcProvider.StartAsync();
+        idp.JwksUriInDiscovery = "http://127.0.0.1:9/realms/clinic/protocol/openid-connect/certs";
+        var db = await pg.NewDatabaseAsync();
+        await using var app = await Start(db);
+        var store = app.Service<SettingsStore>();
+        var token = idp.Token("6f1c2a9e-1b2c-4d5e-8f90-123456789abc");
+
+        await store.SaveAsync(WincheAuthDefaults.SettingsArea, WithKeys(idp, keysAddress: null), "admin@example.com", "Discovery only");
+        Assert.True((await app.WhoAmI(token)).TryGetProperty("signedOut", out _));   // its keys can't be read
+
+        await store.SaveAsync(WincheAuthDefaults.SettingsArea, WithKeys(idp, "http://127.0.0.1:9/nowhere"), "admin@example.com", "A wrong keys address");
+        Assert.True((await app.WhoAmI(token)).TryGetProperty("signedOut", out _));
+
+        // Changed in the console: the new address is read at once (not the one before it).
+        await store.SaveAsync(WincheAuthDefaults.SettingsArea, WithKeys(idp, idp.KeysUrl), "admin@example.com", "The keys inside the network");
+        Assert.Equal("6f1c2a9e-1b2c-4d5e-8f90-123456789abc", (await app.WhoAmI(token)).GetProperty("uid").GetString());
+
+        // The other checks stay: a token for another audience is still turned away.
+        var other = idp.Token("6f1c2a9e-1b2c-4d5e-8f90-123456789abc", audience: "someone-else");
+        Assert.True((await app.WhoAmI(other)).TryGetProperty("signedOut", out _));
+    }
+
+    [Fact]
+    public async Task An_issuer_set_up_in_code_can_have_a_keys_address_instead_of_a_discovery_address()
+    {
+        await using var idp = await FakeOidcProvider.StartAsync();
+        idp.JwksUriInDiscovery = "http://127.0.0.1:9/nowhere";
+        var db = await pg.NewDatabaseAsync();
+        await using var app = await TestApp.StartAsync(db, trust: t => t.TrustIssuer("keycloak", i =>
+        {
+            i.Issuer = idp.Issuer; i.KeysAddress = idp.KeysUrl; i.Audience = "clinic-api"; i.RequireHttpsMetadata = false;
+        }));
+        Assert.Equal("kc-7", (await app.WhoAmI(idp.Token("kc-7"))).GetProperty("uid").GetString());
+    }
+
+    [Fact]
+    public async Task The_provider_check_reads_the_keys_address_when_there_is_one()
+    {
+        await using var idp = await FakeOidcProvider.StartAsync();
+        idp.JwksUriInDiscovery = "http://127.0.0.1:9/nowhere";
+        var db = await pg.NewDatabaseAsync();
+        await using var app = await Start(db);
+        var inspector = app.Service<WincheTokenInspector>();
+        var check = await inspector.CheckProviderAsync(idp.Issuer, requireHttps: false, keysAddress: idp.KeysUrl);
+        Assert.True(check.Found, check.Error);
+        Assert.Equal(1, check.Keys);
+        var wrong = await inspector.CheckProviderAsync(idp.Issuer, requireHttps: false, keysAddress: "http://127.0.0.1:9/nowhere");
+        Assert.False(wrong.Found);
+        Assert.Contains("127.0.0.1:9/nowhere", wrong.Error);
+    }
+
+    [Theory]
+    [InlineData("not an address", true, null, "keys address must be a full address")]
+    [InlineData("http://keycloak.internal:8080/realms/clinic/protocol/openid-connect/certs", true, null, "keys address must use https")]
+    [InlineData("https://keycloak.internal/realms/clinic/protocol/openid-connect/certs", true, "https://keycloak.internal/realms/clinic", "discovery address or a keys address")]
+    public void A_keys_address_is_checked(string keys, bool requireHttps, string? authority, string problem)
+    {
+        var settings = new IdentityProvidersSettings
+        {
+            Providers = [new TrustedProviderSettings { Name = "keycloak", Issuer = "https://auth.example.com/realms/clinic", Audiences = ["a"], KeysAddress = keys, Authority = authority, RequireHttps = requireHttps }],
+        };
+        Assert.Contains(settings.Problems(), p => p.Contains(problem));
+    }
+
+    [Fact]
+    public void An_http_keys_address_is_fine_with_https_not_required()
+    {
+        var settings = new IdentityProvidersSettings
+        {
+            Providers = [new TrustedProviderSettings { Name = "keycloak", Issuer = "https://auth.example.com/realms/clinic", Audiences = ["a"],
+                KeysAddress = "http://keycloak.internal:8080/realms/clinic/protocol/openid-connect/certs", RequireHttps = false }],
+        };
+        Assert.Empty(settings.Problems());
     }
 
     [Fact]

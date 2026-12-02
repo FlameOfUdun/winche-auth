@@ -317,6 +317,13 @@ compares uids across both should check `request.auth.token.issuer` too.
 Fields can be renamed and flattened: `i.Map("realm_access.roles", "roles")`, or joined:
 `i.Map("given_name + family_name", "name")`.
 
+**Keys from another address.** A provider's keys come from the `jwks_uri` its discovery document gives. When that
+address isn't one this server can reach (a public one behind a CDN, while the provider is also reachable inside your
+network), give the keys' own address instead: `i.Issuer = "https://auth.example.com/realms/example"` and
+`i.KeysAddress = "http://keycloak.internal:8080/realms/example/protocol/openid-connect/certs"` (a JWKS; with `http`,
+`RequireHttpsMetadata = false`). No discovery document is read then, and the issuer is still checked against `Issuer`.
+A keys address and a discovery address (`Authority`) don't go together. (2.2.0)
+
 **From the console.** With `t.UseSettings()` and `AddWincheConfig` (Winche.Core), the trusted providers and their
 mapping become the settings area `auth.identityProviders`: the code's values are the starting point, and the Winche
 console can add providers, change mappings, test a pasted token, and restore earlier versions, applied without a
@@ -428,6 +435,11 @@ unhealthy without the database or a signing key, and degraded when user events f
 - Fixed: with an SMTP server, sign-in-link and password-reset emails sent after answering were lost ("Cannot access a
   disposed object" in the log). The SMTP password is now read before answering.
 - `email.sendInBackground` in the settings (the console: Authentication → Settings → Emails to users), on by default.
+
+## Upgrading to 2.2
+
+- New: a trusted provider's keys address (`TrustedIssuer.KeysAddress`, `KeysAddress` in the settings), read instead of
+  its discovery document; the console's provider check reads it too. Nothing changes for providers without one.
 
 ## Upgrading to 2.0
 
